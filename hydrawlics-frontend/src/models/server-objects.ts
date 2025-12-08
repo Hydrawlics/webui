@@ -8,5 +8,8 @@ export type FileStatus = {
   download_url?: string,
   job_id: string,
   progress: number,
-  status: 'queued' | 'processing' | 'completed' | 'failed'
+  status: 'queued' | 'processing' | 'completed' | 'failed',
+  execution_status?: 'connecting' | 'executing' | 'completed' | 'failed',
+  execution_progress?: number,
+  execution_error?: string
 }

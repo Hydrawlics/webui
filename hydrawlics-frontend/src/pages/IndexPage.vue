@@ -117,6 +117,28 @@ const startProgressChecks = () => {
   }, 250)
 }
 
+const startDrawing = async () => {
+  if (!jobId.value) return;
+
+  try {
+    const response = await axios.post(SERVER_URL + `/jobs/${jobId.value}/execute`, {'show_outline': false});
+    console.log('Drawing started:', response.data);
+
+    // Start polling for execution status
+    const interval = setInterval(async () => {
+      const statusResponse = await axios.get(SERVER_URL + `/jobs/${jobId.value}/status`);
+      fileState.value = statusResponse.data;
+
+      if (fileState.value?.execution_status === 'completed' ||
+          fileState.value?.execution_status === 'failed') {
+        clearInterval(interval);
+      }
+    }, 500);
+  } catch (error) {
+    console.error('Failed to start drawing:', error);
+  }
+}
+
 onMounted(()=> {
   if(input.value){
     input.value.addEventListener('change', () => onFileSelection())
@@ -172,9 +194,61 @@ watch(connectionStatus, async (newStatus) => {
       <loading-dots style="font-size: 2rem" class="ml-2"/>
     </div>
 
-    <!-- Show image -->
-    <div v-else-if="sitestage == 'done'" class="flex flex-row items-center">
-      <img v-if="fileState?.download_url" :src="SERVER_URL + fileState.download_url" class="result-img"/>
+    <!-- Show image and start drawing button -->
+    <div v-else-if="sitestage == 'done'" class="flex flex-column items-center">
+      <img v-if="fileState?.download_url" :src="SERVER_URL + fileState.download_url" class="result-img mb-4"/>
+
+      <!-- Execution Status Display -->
+      <div class="execution-status-container">
+        <!-- No execution started -->
+        <div v-if="!fileState?.execution_status" class="flex flex-column items-center gap-2">
+          <button @click="startDrawing" class="start-drawing-btn">
+            Start Drawing
+          </button>
+          <div class="text-sm" style="color: var(--md-sys-color-on-surface-variant)">
+            Ready to send to Arduino
+          </div>
+        </div>
+
+        <!-- Connecting to Arduino -->
+        <div v-else-if="fileState?.execution_status === 'connecting'" class="flex flex-row items-center gap-2">
+          <div style="color: var(--md-sys-color-on-background); font-family: monospace">
+            Connecting to Arduino
+          </div>
+          <loading-dots style="font-size: 1.5rem"/>
+        </div>
+
+        <!-- Executing -->
+        <div v-else-if="fileState?.execution_status === 'executing'" class="flex flex-column items-center gap-2">
+          <div style="color: var(--md-sys-color-on-background); font-family: monospace; font-size: 1.2rem">
+            Drawing in progress...
+          </div>
+          <loading-dots style="font-size: 1.5rem"/>
+        </div>
+
+        <!-- Execution Completed -->
+        <div v-else-if="fileState?.execution_status === 'completed'" class="flex flex-column items-center gap-2">
+          <div style="color: var(--md-sys-color-primary); font-weight: 600; font-size: 1.2rem">
+            ✓ Drawing Complete!
+          </div>
+          <button @click="startDrawing" class="secondary" style="font-size: 0.9rem">
+            Draw Again
+          </button>
+        </div>
+
+        <!-- Execution Failed -->
+        <div v-else-if="fileState?.execution_status === 'failed'" class="flex flex-column items-center gap-2">
+          <div style="color: var(--md-sys-color-error); font-weight: 600">
+            ✗ Drawing Failed
+          </div>
+          <div style="color: var(--md-sys-color-on-surface-variant); font-size: 0.9rem; text-align: center; max-width: 400px">
+            {{ fileState?.execution_error || 'Unknown error occurred' }}
+          </div>
+          <button @click="startDrawing" class="secondary" style="font-size: 0.9rem">
+            Try Again
+          </button>
+        </div>
+      </div>
     </div>
 
 
@@ -367,5 +441,33 @@ button {
 
 .detail-slider::-moz-range-thumb:hover {
   transform: scale(1.2);
+}
+
+.execution-status-container {
+  margin-top: 1rem;
+  padding: 1.5rem;
+  border-radius: 1rem;
+  background-color: var(--md-sys-color-surface-container);
+  min-width: 300px;
+}
+
+.start-drawing-btn {
+  font-size: 1.1rem;
+  padding: 0.8em 2em;
+  font-weight: 600;
+  animation: pulse-subtle 2s ease-in-out infinite;
+}
+
+@keyframes pulse-subtle {
+  0%, 100% {
+    transform: scale(1);
+  }
+  50% {
+    transform: scale(1.05);
+  }
+}
+
+.gap-2 {
+  gap: 0.5rem;
 }
 </style>

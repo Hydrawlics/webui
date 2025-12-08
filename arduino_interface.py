@@ -82,9 +82,28 @@ def find_gcode_files() -> list[str]:
 
 
 def detect_serial_port() -> Optional[str]:
-    """Return first detected serial port (Windows COMx or Unix tty), or None."""
-    ports = [p.device for p in serial_list_ports.comports()]
-    return ports[0] if ports else None
+    """Return first detected Arduino serial port, or None."""
+    ports = list(serial_list_ports.comports())
+
+    # Prioritize Arduino devices (USB CDC ACM devices like /dev/ttyACM*)
+    arduino_ports = [p for p in ports if 'ACM' in p.device or 'Arduino' in p.description]
+    if arduino_ports:
+        print(f"Found Arduino on {arduino_ports[0].device}: {arduino_ports[0].description}")
+        return arduino_ports[0].device
+
+    # Fallback to any USB serial device
+    usb_ports = [p for p in ports if 'USB' in p.device or 'ttyUSB' in p.device]
+    if usb_ports:
+        print(f"Found USB serial on {usb_ports[0].device}: {usb_ports[0].description}")
+        return usb_ports[0].device
+
+    # Last resort: return first port (but skip ttyS* which are usually not real devices)
+    real_ports = [p for p in ports if 'ttyS' not in p.device]
+    if real_ports:
+        print(f"Found serial port {real_ports[0].device}: {real_ports[0].description}")
+        return real_ports[0].device
+
+    return None
 
 
 class ArduinoInterface:
@@ -279,12 +298,12 @@ class ArmMonitor:
     def __init__(self, arduino: ArduinoInterface):
         self.arduino = arduino
         self.running = False
-        # Initial position in G-code space to match Arduino world position (0.43, 0.10, 0.0)
+        # Initial position in G-code space (center of drawing area)
         # World coords: X+ = forward (away from base), Y+ = up, Z+ = left
-        # Drawing space offset: (0.3425, 0, 0.1632)
+        # Drawing space offset: (0.4, 0, 0.113688) - based on physical constraints
         # Coordinate transform: world = offset + Vector3(gcode.y, gcode.z, -gcode.x)
-        # To get world (0.43, 0.10, 0.0): gcode = (0.1632, 0.0875, 0.10)
-        self.position = {'x': 0.1632, 'y': 0.0875, 'z': 0.10}  # G-code coordinates in meters
+        # Starting at center: gcode = (0.163, 0.092, 0.10) for world ~(0.492, 0.10, -0.05)
+        self.position = {'x': 0.163, 'y': 0.092, 'z': 0.10}  # G-code coordinates in meters
         self.last_serial_data = []
         self.target_angles = {'base': None, 'j1': None, 'j2': None, 'j3': None}
         self.current_angles = {'base': None, 'j1': None, 'j2': None, 'j3': None}
@@ -469,10 +488,10 @@ class ArmMonitor:
 
         # Calculate world position from G-code position
         # Transform: world = offset + Vector3(gcode.y, gcode.z, -gcode.x)
-        # Offset: (0.3425, 0, 0.1632)
-        world_x = 0.3425 + self.position['y']
+        # Offset: (0.4, 0, 0.113688) - based on physical constraints
+        world_x = 0.4 + self.position['y']
         world_y = 0.0 + self.position['z']
-        world_z = 0.1632 + (-self.position['x'])
+        world_z = 0.113688 + (-self.position['x'])
 
         # Position display (show world position in mm)
         print(f"{BOLD}World Position:{RESET}")
@@ -567,9 +586,9 @@ class ArmMonitor:
                 height, width = stdscr.getmaxyx()
 
                 # Calculate world position from G-code position
-                world_x = 0.3425 + self.position['y']
+                world_x = 0.4 + self.position['y']
                 world_y = 0.0 + self.position['z']
-                world_z = 0.1632 + (-self.position['x'])
+                world_z = 0.113688 + (-self.position['x'])
 
                 # Header
                 y = 0
@@ -724,8 +743,8 @@ def send_gcode_file(arduino: ArduinoInterface, filepath: str) -> bool:
         lines = []
         for raw in f:
             s = raw.strip()
-            # Skip empty lines and comments
-            if not s or s.startswith(';'):
+            # Skip empty lines, semicolon comments, and parenthesis comments
+            if not s or s.startswith(';') or s.startswith('('):
                 continue
             lines.append(s)
 

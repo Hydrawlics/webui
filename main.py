@@ -11,6 +11,8 @@ from datetime import datetime
 from time import sleep
 from io import BytesIO
 from gCode import path_to_gcode
+from arduino_interface import ArduinoInterface, send_gcode_file, detect_serial_port
+from serial.serialutil import SerialException
 
 from flask import Flask, jsonify, request, send_file
 from flask_cors import CORS
@@ -32,6 +34,14 @@ os.makedirs(app.config['PROCESSED_FOLDER'], exist_ok=True)
 
 # In-memory job storage (use Redis in production)
 jobs = {}
+
+# Arduino connection state
+arduino_connection = {
+    'connected': False,
+    'port': None,
+    'interface': None,
+    'last_check': None
+}
 
 # Allowed file extensions
 ALLOWED_EXTENSIONS = {'png', 'jpg'}
@@ -87,12 +97,37 @@ def apply_edge_detection(input_path, output_path, job_id):
         # Convert to paths format
         paths = contours_to_paths(contours_to_use)
         print(f"[{job_id}] Converted to {len(paths)} paths")
-        
+
+        # Calculate scale factor to convert pixels to mm
+        # Drawing space: 316.8mm (width) x 178.2mm (height), origin at bottom-left
+        DRAWING_WIDTH_MM = 220
+        DRAWING_HEIGHT_MM = 120
+
+        img_height, img_width = img.shape[:2]
+
+        # Scale to fit within drawing space while preserving aspect ratio
+        scale_x = DRAWING_WIDTH_MM / img_width
+        scale_y = DRAWING_HEIGHT_MM / img_height
+        scale = min(scale_x, scale_y)  # Use smaller scale to fit within bounds
+
+        # Calculate actual drawing size after scaling
+        scaled_width = img_width * scale
+        scaled_height = img_height * scale
+
+        # Center the drawing in the available space
+        offset_x = (DRAWING_WIDTH_MM - scaled_width) / 2
+        offset_y = (DRAWING_HEIGHT_MM - scaled_height) / 2
+
+        print(f"[{job_id}] Image size: {img_width}x{img_height}px")
+        print(f"[{job_id}] Drawing space: {DRAWING_WIDTH_MM}x{DRAWING_HEIGHT_MM}mm")
+        print(f"[{job_id}] Scaled size: {scaled_width:.2f}x{scaled_height:.2f}mm")
+        print(f"[{job_id}] Scale: {scale:.4f}, Offsets: ({offset_x:.2f}, {offset_y:.2f})mm")
+
         # Always save to the same filename (overwrites previous)
         gcode_path = os.path.join(os.path.dirname(__file__), 'output.gcode')  # Save in main folder
 
-        path_to_gcode(gcode_path, paths, z_safe=100.0, z_cut=0.0, 
-                      feed_xy=1500, feed_z=3000)
+        path_to_gcode(gcode_path, paths, z_safe=110.0, z_cut=50.0,
+                      feed_xy=1500, feed_z=3000, scale=scale, offset_x=offset_x, offset_y=offset_y)
     
         jobs[job_id]['gcode_path'] = gcode_path
         jobs[job_id]['progress'] = 90
@@ -121,6 +156,41 @@ def contours_to_paths(contours):
         path = [(float(pt[0]), float(pt[1])) for pt in contour.reshape(-1, 2)]
         paths.append(path)
     return paths
+
+def generate_outline_gcode(output_path, width_mm=227.3, height_mm=127.9, z_safe=150.0, z_cut=50.0):
+    """Generate G-code to outline the drawing area rectangle"""
+    # Convert mm to meters
+    width_m = width_mm / 1000.0
+    height_m = height_mm / 1000.0
+    z_safe_m = z_safe / 1000.0
+    z_cut_m = z_cut / 1000.0
+
+    with open(output_path, 'w') as f:
+        f.write("; Drawing Area Outline\n")
+        f.write("; Origin: Bottom-left (0, 0)\n")
+        f.write(f"; Size: {width_mm}mm x {height_mm}mm\n")
+        f.write("G90 ; Absolute positioning\n")
+        f.write("\n")
+
+        # Move to safe height
+        f.write(f"G0 Z{z_safe_m:.6f} ; Move to safe height\n")
+
+        # Move to bottom-left corner (0, 0, z_safe)
+        f.write(f"G0 X0.000000 Y0.000000 Z{z_safe_m:.6f} ; Bottom-left corner\n")
+
+        # Lower to drawing height (z_cut, not 0)
+        f.write(f"G1 Z{z_cut_m:.6f} F3000 ; Lower to drawing height\n")
+
+        # Trace rectangle: (0,0) → (width,0) → (width,height) → (0,height) → (0,0)
+        f.write(f"G1 X{width_m:.6f} Y0.000000 F1500 ; Bottom edge\n")
+        f.write(f"G1 X{width_m:.6f} Y{height_m:.6f} F1500 ; Right edge\n")
+        f.write(f"G1 X0.000000 Y{height_m:.6f} F1500 ; Top edge\n")
+        f.write(f"G1 X0.000000 Y0.000000 F1500 ; Left edge back to origin\n")
+
+        # Raise to safe height
+        f.write(f"G0 Z{z_safe_m:.6f} ; Raise to safe height\n")
+        f.write("\n")
+        f.write("; End of outline\n")
 
 # sanity check route
 @app.route('/ping', methods=['GET'])
@@ -254,10 +324,13 @@ def get_job_status(job_id):
         'status': job['status'],
         'progress': job['progress'],
         'created_at': job['created_at'],
-        'contour_count': job.get('contour_count', 0),  # <-- added
-        'slider': job.get('slider', 100)
+        'contour_count': job.get('contour_count', 0),
+        'slider': job.get('slider', 100),
+        'execution_status': job.get('execution_status'),
+        'execution_progress': job.get('execution_progress', 0),
+        'execution_error': job.get('execution_error')
     }
-    
+
     if job['status'] == 'completed':
         # point frontend to the render endpoint and include the stored slider
         response['download_url'] = f'/jobs/{job_id}/render?slider={job.get("slider", 100)}'
@@ -265,7 +338,7 @@ def get_job_status(job_id):
     elif job['status'] == 'failed':
         response['error'] = job['error']
         response['completed_at'] = job['completed_at']
-    
+
     return jsonify(response)
 
 @app.route('/jobs/<job_id>/download', methods=['GET'])
@@ -343,6 +416,162 @@ def list_jobs():
         'created_at': job['created_at'],
         'original_filename': job['original_filename']
     } for job_id, job in jobs.items()])
+
+def execute_gcode_background(job_id, gcode_path, show_outline=False):
+    """Execute G-code in background thread"""
+    try:
+        # Update job status
+        jobs[job_id]['execution_status'] = 'connecting'
+        jobs[job_id]['execution_progress'] = 0
+
+        # Connect to Arduino if not already connected
+        if not arduino_connection['connected'] or arduino_connection['interface'] is None:
+            port = arduino_connection['port'] or detect_serial_port()
+            if not port:
+                raise Exception("No Arduino found. Please connect Arduino and try again.")
+
+            print(f"[{job_id}] Detected port: {port}")
+            print(f"[{job_id}] Connecting to Arduino on {port}...")
+
+            try:
+                arduino_connection['interface'] = ArduinoInterface(port=port)
+                arduino_connection['connected'] = True
+                arduino_connection['port'] = port
+                print(f"[{job_id}] Connected to Arduino")
+            except PermissionError as e:
+                raise Exception(f"Permission denied accessing {port}. On Linux, add your user to the 'dialout' group: sudo usermod -a -G dialout $USER (then logout/login)")
+            except Exception as e:
+                raise Exception(f"Failed to connect to {port}: {str(e)}")
+
+        jobs[job_id]['execution_status'] = 'executing'
+        jobs[job_id]['execution_progress'] = 10
+
+        # Send outline preview if requested
+        if show_outline:
+            print(f"[{job_id}] Generating and sending drawing area outline preview...")
+            outline_path = os.path.join(os.path.dirname(__file__), 'outline_preview.gcode')
+            generate_outline_gcode(outline_path)
+
+            outline_success = send_gcode_file(arduino_connection['interface'], outline_path)
+            if not outline_success:
+                raise Exception("Failed to send outline preview to Arduino")
+
+            print(f"[{job_id}] Outline preview completed. Waiting 5 seconds before drawing...")
+            jobs[job_id]['execution_progress'] = 30
+            sleep(5)
+            jobs[job_id]['execution_progress'] = 40
+
+        # Send actual drawing G-code file
+        print(f"[{job_id}] Sending drawing G-code file: {gcode_path}")
+        success = send_gcode_file(arduino_connection['interface'], gcode_path)
+
+        if success:
+            jobs[job_id]['execution_status'] = 'completed'
+            jobs[job_id]['execution_progress'] = 100
+            print(f"[{job_id}] G-code execution completed successfully")
+        else:
+            jobs[job_id]['execution_status'] = 'failed'
+            jobs[job_id]['execution_error'] = 'Failed to send G-code to Arduino'
+            print(f"[{job_id}] G-code execution failed")
+
+    except SerialException as e:
+        jobs[job_id]['execution_status'] = 'failed'
+        jobs[job_id]['execution_error'] = f'Arduino connection error: {str(e)}'
+        arduino_connection['connected'] = False
+        arduino_connection['interface'] = None
+        print(f"[{job_id}] Serial error: {e}")
+    except Exception as e:
+        jobs[job_id]['execution_status'] = 'failed'
+        jobs[job_id]['execution_error'] = str(e)
+        print(f"[{job_id}] Execution error: {e}")
+        import traceback
+        traceback.print_exc()
+
+@app.route('/arduino/status', methods=['GET'])
+def arduino_status():
+    """Check Arduino connection status"""
+    # Try to detect Arduino if not connected
+    if not arduino_connection['connected']:
+        port = detect_serial_port()
+        return jsonify({
+            'connected': False,
+            'port': port,
+            'available': port is not None
+        })
+
+    return jsonify({
+        'connected': True,
+        'port': arduino_connection['port']
+    })
+
+@app.route('/arduino/connect', methods=['POST'])
+def arduino_connect():
+    """Manually connect to Arduino"""
+    try:
+        # Get port from request or auto-detect
+        data = request.get_json() or {}
+        port = data.get('port') or detect_serial_port()
+
+        if not port:
+            return jsonify({'error': 'No Arduino found'}), 404
+
+        # Close existing connection if any
+        if arduino_connection['interface']:
+            try:
+                arduino_connection['interface'].close()
+            except:
+                pass
+
+        # Connect
+        arduino_connection['interface'] = ArduinoInterface(port=port)
+        arduino_connection['connected'] = True
+        arduino_connection['port'] = port
+
+        return jsonify({
+            'connected': True,
+            'port': port,
+            'message': 'Connected to Arduino successfully'
+        })
+
+    except SerialException as e:
+        arduino_connection['connected'] = False
+        arduino_connection['interface'] = None
+        return jsonify({'error': f'Connection failed: {str(e)}'}), 500
+
+@app.route('/jobs/<job_id>/execute', methods=['POST'])
+def execute_job(job_id):
+    """Send G-code to Arduino for execution"""
+    if job_id not in jobs:
+        return jsonify({'error': 'Job not found'}), 404
+
+    job = jobs[job_id]
+    if job.get('status') != 'completed':
+        return jsonify({'error': 'Job not completed yet'}), 400
+
+    # Check if G-code file exists
+    gcode_path = job.get('gcode_path')
+    if not gcode_path or not os.path.exists(gcode_path):
+        return jsonify({'error': 'G-code file not found'}), 404
+
+    # Check if already executing
+    if job.get('execution_status') == 'executing':
+        return jsonify({'error': 'Job is already executing'}), 400
+
+    # Get outline preview option from request body (default: False)
+    data = request.get_json() or {}
+    show_outline = data.get('show_outline', False)
+
+    # Start execution in background thread
+    thread = threading.Thread(target=execute_gcode_background, args=(job_id, gcode_path, show_outline))
+    thread.daemon = True
+    thread.start()
+
+    return jsonify({
+        'job_id': job_id,
+        'message': 'G-code execution started',
+        'execution_status': 'connecting',
+        'show_outline': show_outline
+    }), 202
 
 if __name__ == '__main__':
     app.run(debug=True, host='0.0.0.0', port=5000)
