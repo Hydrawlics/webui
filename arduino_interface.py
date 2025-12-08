@@ -3,11 +3,27 @@ from time import sleep
 import glob
 import argparse
 import time
+import sys
+import threading
 from typing import Optional
 from enum import Enum
 
 from serial.serialutil import SerialException
 from serial.tools import list_ports as serial_list_ports
+
+try:
+    from pynput import keyboard
+    PYNPUT_AVAILABLE = True
+except ImportError:
+    PYNPUT_AVAILABLE = False
+
+try:
+    import curses
+    CURSES_AVAILABLE = True
+except ImportError:
+    CURSES_AVAILABLE = False
+
+KEYBOARD_AVAILABLE = PYNPUT_AVAILABLE or CURSES_AVAILABLE
 
 # Constants
 BAUD_RATE = 115200
@@ -18,9 +34,23 @@ COMMAND_DELAY = 0.1
 MAX_GCODE_SIZE = 4000
 ARDUINO_BUFFER_SIZE = 8192
 
+# Monitor mode constants
+MONITOR_REFRESH_RATE = 0.1  # 10 Hz display update
+MOVEMENT_STEP = 0.005  # meters per keypress (5mm)
+MOVEMENT_SPEED = 100  # mm/min for continuous movement
+
 # Terminal colors
 ORANGE = '\033[38;5;208m'
+RED = '\033[91m'
+GREEN = '\033[92m'
+YELLOW = '\033[93m'
+BLUE = '\033[94m'
+MAGENTA = '\033[95m'
+CYAN = '\033[96m'
 RESET = '\033[0m'
+BOLD = '\033[1m'
+CLEAR_LINE = '\033[2K'
+MOVE_UP = '\033[F'
 
 
 class Protocol(str, Enum):
@@ -242,6 +272,443 @@ class ArduinoInterface:
         return -1
 
 
+class ArmMonitor:
+    """
+    Real-time monitor for arm status with keyboard control.
+    """
+    def __init__(self, arduino: ArduinoInterface):
+        self.arduino = arduino
+        self.running = False
+        # Initial position in G-code space to match Arduino world position (0.43, 0.10, 0.0)
+        # World coords: X+ = forward (away from base), Y+ = up, Z+ = left
+        # Drawing space offset: (0.3425, 0, 0.1632)
+        # Coordinate transform: world = offset + Vector3(gcode.y, gcode.z, -gcode.x)
+        # To get world (0.43, 0.10, 0.0): gcode = (0.1632, 0.0875, 0.10)
+        self.position = {'x': 0.1632, 'y': 0.0875, 'z': 0.10}  # G-code coordinates in meters
+        self.last_serial_data = []
+        self.target_angles = {'base': None, 'j1': None, 'j2': None, 'j3': None}
+        self.current_angles = {'base': None, 'j1': None, 'j2': None, 'j3': None}
+        self.i2c_errors = 0
+        self.sensor_errors = 0
+
+        # Keyboard state
+        self.keys_pressed = set()
+        self.lock = threading.Lock()
+
+    def on_press(self, key):
+        """Handle key press events."""
+        with self.lock:
+            try:
+                if hasattr(key, 'char') and key.char:
+                    self.keys_pressed.add(key.char.lower())
+                elif key == keyboard.Key.space:
+                    self.keys_pressed.add('space')
+                elif key == keyboard.Key.shift or key == keyboard.Key.shift_l or key == keyboard.Key.shift_r:
+                    self.keys_pressed.add('shift')
+                elif key == keyboard.Key.up:
+                    self.keys_pressed.add('up')
+                elif key == keyboard.Key.down:
+                    self.keys_pressed.add('down')
+                elif key == keyboard.Key.left:
+                    self.keys_pressed.add('left')
+                elif key == keyboard.Key.right:
+                    self.keys_pressed.add('right')
+            except AttributeError:
+                pass
+
+    def on_release(self, key):
+        """Handle key release events."""
+        with self.lock:
+            try:
+                if hasattr(key, 'char') and key.char:
+                    self.keys_pressed.discard(key.char.lower())
+                elif key == keyboard.Key.space:
+                    self.keys_pressed.discard('space')
+                elif key == keyboard.Key.shift or key == keyboard.Key.shift_l or key == keyboard.Key.shift_r:
+                    self.keys_pressed.discard('shift')
+                elif key == keyboard.Key.up:
+                    self.keys_pressed.discard('up')
+                elif key == keyboard.Key.down:
+                    self.keys_pressed.discard('down')
+                elif key == keyboard.Key.left:
+                    self.keys_pressed.discard('left')
+                elif key == keyboard.Key.right:
+                    self.keys_pressed.discard('right')
+
+                # ESC or 'q' to quit
+                if key == keyboard.Key.esc or (hasattr(key, 'char') and key.char == 'q'):
+                    self.running = False
+                    return False  # Stop listener
+            except AttributeError:
+                pass
+
+    def process_movement(self):
+        """Process keyboard input and send movement commands."""
+        with self.lock:
+            keys = self.keys_pressed.copy()
+
+        if not keys:
+            return
+
+        # Calculate movement deltas
+        dx = dy = dz = 0.0
+
+        # WASD for XY plane
+        if 'w' in keys:
+            dy += MOVEMENT_STEP
+        if 's' in keys:
+            dy -= MOVEMENT_STEP
+        if 'a' in keys:
+            dx -= MOVEMENT_STEP
+        if 'd' in keys:
+            dx += MOVEMENT_STEP
+
+        # Arrow keys alternative
+        if 'up' in keys:
+            dy += MOVEMENT_STEP
+        if 'down' in keys:
+            dy -= MOVEMENT_STEP
+        if 'left' in keys:
+            dx -= MOVEMENT_STEP
+        if 'right' in keys:
+            dx += MOVEMENT_STEP
+
+        # Space for up (Z+), Shift for down (Z-)
+        if 'space' in keys:
+            dz += MOVEMENT_STEP
+        if 'shift' in keys:
+            dz -= MOVEMENT_STEP
+
+        # Update position and send G-code if any movement
+        if dx != 0 or dy != 0 or dz != 0:
+            self.position['x'] += dx
+            self.position['y'] += dy
+            self.position['z'] += dz
+
+            # Send G0 (rapid move) command
+            gcode = f"G0 X{self.position['x']:.2f} Y{self.position['y']:.2f} Z{self.position['z']:.2f} F{MOVEMENT_SPEED}"
+            try:
+                # Non-blocking send - just write directly without waiting
+                self.arduino.ser.write((gcode + '\n').encode('utf-8'))
+                self.arduino.ser.flush()
+            except Exception as e:
+                pass  # Ignore errors in monitor mode
+
+    def read_serial_data(self):
+        """Non-blocking read of serial data from Arduino."""
+        try:
+            while self.arduino.ser.in_waiting > 0:
+                line = self.arduino.ser.readline().decode('utf-8', errors='ignore').strip()
+                if line:
+                    self.last_serial_data.append(line)
+                    # Keep only last 10 lines
+                    if len(self.last_serial_data) > 10:
+                        self.last_serial_data.pop(0)
+
+                    # Parse for target joint angles (from IK)
+                    if line.startswith('TARGET:'):
+                        if 'IK_FAILED' in line:
+                            self.target_angles = {'base': 'FAIL', 'j1': 'FAIL', 'j2': 'FAIL', 'j3': 'FAIL'}
+                        else:
+                            # Parse format: "TARGET: Base=X J1=Y J2=Z J3=W"
+                            parts = line.replace('TARGET:', '').split()
+                            for part in parts:
+                                if '=' in part:
+                                    key, val = part.split('=')
+                                    try:
+                                        if key == 'Base':
+                                            self.target_angles['base'] = float(val)
+                                        elif key == 'J1':
+                                            self.target_angles['j1'] = float(val)
+                                        elif key == 'J2':
+                                            self.target_angles['j2'] = float(val)
+                                        elif key == 'J3':
+                                            self.target_angles['j3'] = float(val)
+                                    except ValueError:
+                                        pass
+
+                    # Parse for current joint angles (measured)
+                    if line.startswith('CURRENT:'):
+                        if 'N/A' in line:
+                            self.current_angles = {'base': 'N/A', 'j1': 'N/A', 'j2': 'N/A', 'j3': 'N/A'}
+                        else:
+                            # Parse format: "CURRENT: Base=X J1=Y J2=Z J3=W"
+                            parts = line.replace('CURRENT:', '').split()
+                            for part in parts:
+                                if '=' in part:
+                                    key, val = part.split('=')
+                                    try:
+                                        if key == 'Base':
+                                            self.current_angles['base'] = float(val)
+                                        elif key == 'J1':
+                                            self.current_angles['j1'] = float(val)
+                                        elif key == 'J2':
+                                            self.current_angles['j2'] = float(val)
+                                        elif key == 'J3':
+                                            self.current_angles['j3'] = float(val)
+                                    except ValueError:
+                                        pass
+
+                    # Parse for error indicators
+                    if 'I2C' in line or 'error' in line.lower():
+                        self.i2c_errors += 1
+                    if 'sensor' in line.lower() and 'error' in line.lower():
+                        self.sensor_errors += 1
+        except Exception:
+            pass  # Ignore errors
+
+    def display_status(self):
+        """Display current arm status in terminal."""
+        # Clear previous display (move cursor up and clear lines)
+        print('\033[H\033[J', end='')  # Clear screen and move to top
+
+        # Header
+        print(f"{BOLD}{CYAN}╔══════════════════════════════════════════════════════════════╗{RESET}")
+        print(f"{BOLD}{CYAN}║{RESET}  {BOLD}HYDRAWLICS ARM MONITOR{RESET}                                  {BOLD}{CYAN}║{RESET}")
+        print(f"{BOLD}{CYAN}╚══════════════════════════════════════════════════════════════╝{RESET}\n")
+
+        # Calculate world position from G-code position
+        # Transform: world = offset + Vector3(gcode.y, gcode.z, -gcode.x)
+        # Offset: (0.3425, 0, 0.1632)
+        world_x = 0.3425 + self.position['y']
+        world_y = 0.0 + self.position['z']
+        world_z = 0.1632 + (-self.position['x'])
+
+        # Position display (show world position in mm)
+        print(f"{BOLD}World Position:{RESET}")
+        print(f"  {BLUE}X:{RESET} {world_x*1000:>8.2f} mm   {GREEN}Y:{RESET} {world_y*1000:>8.2f} mm   {MAGENTA}Z:{RESET} {world_z*1000:>8.2f} mm")
+        print(f"{BOLD}G-Code Position:{RESET}")
+        print(f"  {BLUE}X:{RESET} {self.position['x']*1000:>8.2f} mm   {GREEN}Y:{RESET} {self.position['y']*1000:>8.2f} mm   {MAGENTA}Z:{RESET} {self.position['z']*1000:>8.2f} mm\n")
+
+        # Error counters
+        error_color = RED if (self.i2c_errors > 0 or self.sensor_errors > 0) else GREEN
+        print(f"{BOLD}Error Statistics:{RESET}")
+        print(f"  I2C Errors:    {error_color}{self.i2c_errors:>4d}{RESET}")
+        print(f"  Sensor Errors: {error_color}{self.sensor_errors:>4d}{RESET}\n")
+
+        # Serial data stream (last 10 lines)
+        print(f"{BOLD}Arduino Output:{RESET}")
+        print(f"{YELLOW}{'─' * 60}{RESET}")
+        for line in self.last_serial_data[-8:]:  # Show last 8 lines
+            # Color code based on content
+            if 'error' in line.lower() or 'ERR' in line:
+                print(f"{RED}{line}{RESET}")
+            elif 'OK' in line or 'Ready' in line:
+                print(f"{GREEN}{line}{RESET}")
+            else:
+                print(f"{line}")
+        print(f"{YELLOW}{'─' * 60}{RESET}\n")
+
+        # Controls help
+        print(f"{BOLD}Controls:{RESET}")
+        print(f"  {CYAN}WASD{RESET} / {CYAN}Arrow Keys{RESET}: Move XY plane")
+        print(f"  {CYAN}Space{RESET}: Move Up (Z+)   {CYAN}Shift{RESET}: Move Down (Z-)")
+        print(f"  {CYAN}Q{RESET} / {CYAN}ESC{RESET}: Quit")
+        print(f"\n{YELLOW}Movement step: {MOVEMENT_STEP*1000:.1f} mm @ {MOVEMENT_SPEED} mm/min{RESET}")
+
+    def run(self):
+        """Main monitor loop (pynput version)."""
+        if not PYNPUT_AVAILABLE:
+            print(f"{RED}Error: pynput library not available.{RESET}")
+            print("Install with: pip install pynput")
+            return
+
+        self.running = True
+
+        # Start keyboard listener in background thread
+        listener = keyboard.Listener(on_press=self.on_press, on_release=self.on_release)
+        listener.start()
+
+        print("\n" * 25)  # Clear screen with newlines
+
+        try:
+            while self.running:
+                self.read_serial_data()
+                self.process_movement()
+                self.display_status()
+                sleep(MONITOR_REFRESH_RATE)
+
+        except KeyboardInterrupt:
+            pass
+        finally:
+            listener.stop()
+            print(f"\n{GREEN}Monitor stopped.{RESET}")
+
+    def run_curses(self, stdscr):
+        """Main monitor loop (curses version for Wayland compatibility)."""
+        # Setup curses
+        curses.curs_set(0)  # Hide cursor
+        stdscr.nodelay(1)   # Non-blocking input
+        stdscr.timeout(50)  # 50ms timeout for getch()
+
+        # Enable immediate mode on Arduino for responsive keyboard control
+        try:
+            self.arduino.ser.write(b"M1000\n")
+            self.arduino.ser.flush()
+            sleep(0.1)  # Give Arduino time to process
+        except Exception:
+            pass
+
+        self.running = True
+
+        # Start background thread to read Arduino responses
+        def read_loop():
+            while self.running:
+                self.read_serial_data()
+                sleep(0.05)
+
+        reader_thread = threading.Thread(target=read_loop, daemon=True)
+        reader_thread.start()
+
+        try:
+            while self.running:
+                # Draw UI
+                stdscr.clear()
+                height, width = stdscr.getmaxyx()
+
+                # Calculate world position from G-code position
+                world_x = 0.3425 + self.position['y']
+                world_y = 0.0 + self.position['z']
+                world_z = 0.1632 + (-self.position['x'])
+
+                # Header
+                y = 0
+                title = "HYDRAWLICS ARM MONITOR (3D Control)"
+                stdscr.addstr(y, (width - len(title)) // 2, title, curses.A_BOLD)
+                y += 2
+
+                # World Position
+                stdscr.addstr(y, 2, "World Position:", curses.A_BOLD)
+                y += 1
+                stdscr.addstr(y, 4, f"X: {world_x*1000:>8.2f} mm   Y: {world_y*1000:>8.2f} mm   Z: {world_z*1000:>8.2f} mm")
+                y += 1
+
+                # G-Code Position
+                stdscr.addstr(y, 2, "G-Code Position:", curses.A_BOLD)
+                y += 1
+                stdscr.addstr(y, 4, f"X: {self.position['x']*1000:>8.2f} mm   Y: {self.position['y']*1000:>8.2f} mm   Z: {self.position['z']*1000:>8.2f} mm")
+                y += 2
+
+                # Target Joint Angles (IK)
+                stdscr.addstr(y, 2, "Target Angles (IK):", curses.A_BOLD)
+                y += 1
+                tbase_str = f"{self.target_angles['base']:.1f}°" if isinstance(self.target_angles['base'], float) else (self.target_angles['base'] or '---')
+                tj1_str = f"{self.target_angles['j1']:.1f}°" if isinstance(self.target_angles['j1'], float) else (self.target_angles['j1'] or '---')
+                tj2_str = f"{self.target_angles['j2']:.1f}°" if isinstance(self.target_angles['j2'], float) else (self.target_angles['j2'] or '---')
+                tj3_str = f"{self.target_angles['j3']:.1f}°" if isinstance(self.target_angles['j3'], float) else (self.target_angles['j3'] or '---')
+                stdscr.addstr(y, 4, f"Base: {tbase_str:>8s}   J1: {tj1_str:>8s}   J2: {tj2_str:>8s}   J3: {tj3_str:>8s}")
+                y += 1
+
+                # Current Joint Angles (Measured)
+                stdscr.addstr(y, 2, "Current Angles (Encoders):", curses.A_BOLD)
+                y += 1
+                cbase_str = f"{self.current_angles['base']:.1f}°" if isinstance(self.current_angles['base'], float) else (self.current_angles['base'] or '---')
+                cj1_str = f"{self.current_angles['j1']:.1f}°" if isinstance(self.current_angles['j1'], float) else (self.current_angles['j1'] or '---')
+                cj2_str = f"{self.current_angles['j2']:.1f}°" if isinstance(self.current_angles['j2'], float) else (self.current_angles['j2'] or '---')
+                cj3_str = f"{self.current_angles['j3']:.1f}°" if isinstance(self.current_angles['j3'], float) else (self.current_angles['j3'] or '---')
+                stdscr.addstr(y, 4, f"Base: {cbase_str:>8s}   J1: {cj1_str:>8s}   J2: {cj2_str:>8s}   J3: {cj3_str:>8s}")
+                y += 2
+
+                # Error counters
+                stdscr.addstr(y, 2, "Error Statistics:", curses.A_BOLD)
+                y += 1
+                stdscr.addstr(y, 4, f"I2C Errors: {self.i2c_errors:>4d}   Sensor Errors: {self.sensor_errors:>4d}")
+                y += 2
+
+                # Arduino output
+                stdscr.addstr(y, 2, "Arduino Output:", curses.A_BOLD)
+                y += 1
+                for line in self.last_serial_data[-8:]:
+                    if y < height - 6:
+                        stdscr.addstr(y, 4, line[:width-6])
+                        y += 1
+
+                # Controls
+                y = height - 4
+                stdscr.addstr(y, 2, "Controls:", curses.A_BOLD)
+                y += 1
+                stdscr.addstr(y, 4, "WASD: XY plane | Arrow Up/Down: Z axis | Q/ESC: Quit")
+                y += 1
+                stdscr.addstr(y, 4, f"Movement step: {MOVEMENT_STEP*1000:.1f} mm @ {MOVEMENT_SPEED} mm/min")
+
+                stdscr.refresh()
+
+                # Get key press
+                try:
+                    key = stdscr.getch()
+                except:
+                    key = -1
+
+                if key == -1:
+                    continue
+
+                # Process key
+                dx = dy = dz = 0.0
+
+                if key == 27 or key == ord('q') or key == ord('Q'):  # ESC or Q
+                    self.running = False
+                    break
+                # WASD for XY plane only
+                elif key == ord('w') or key == ord('W'):
+                    dy += MOVEMENT_STEP
+                elif key == ord('s') or key == ord('S'):
+                    dy -= MOVEMENT_STEP
+                elif key == ord('a') or key == ord('A'):
+                    dx -= MOVEMENT_STEP
+                elif key == ord('d') or key == ord('D'):
+                    dx += MOVEMENT_STEP
+                # Arrow keys for Z axis (up/down)
+                elif key == curses.KEY_UP:
+                    dz += MOVEMENT_STEP
+                elif key == curses.KEY_DOWN:
+                    dz -= MOVEMENT_STEP
+
+                # Send movement command
+                if dx != 0 or dy != 0 or dz != 0:
+                    self.position['x'] += dx
+                    self.position['y'] += dy
+                    self.position['z'] += dz
+
+                    gcode = f"G0 X{self.position['x']:.2f} Y{self.position['y']:.2f} Z{self.position['z']:.2f} F{MOVEMENT_SPEED}"
+                    try:
+                        self.arduino.ser.write((gcode + '\n').encode('utf-8'))
+                        self.arduino.ser.flush()
+                    except Exception:
+                        pass
+
+        except KeyboardInterrupt:
+            pass
+        finally:
+            self.running = False
+
+
+def run_monitor_mode(port: str):
+    """Run interactive monitor mode."""
+    try:
+        with ArduinoInterface(port=port, timeout=0.1) as arduino:
+            monitor = ArmMonitor(arduino)
+
+            # Prefer curses (works on Wayland), fallback to pynput
+            if CURSES_AVAILABLE:
+                print("Starting monitor in curses mode (Wayland-compatible)...")
+                curses.wrapper(monitor.run_curses)
+            elif PYNPUT_AVAILABLE:
+                print("Starting monitor in pynput mode...")
+                monitor.run()
+            else:
+                print(f"{RED}Error: No keyboard library available.{RESET}")
+                print("Install either:")
+                print("  - curses (usually pre-installed on Linux)")
+                print("  - pynput: pip install pynput")
+                exit(1)
+
+    except SerialException as e:
+        print(f"{RED}Serial error: {e}{RESET}")
+        exit(1)
+    except KeyboardInterrupt:
+        print(f"\n{YELLOW}Monitor interrupted by user.{RESET}")
+
+
 def send_gcode_file(arduino: ArduinoInterface, filepath: str) -> bool:
     """
     Send entire G-code file to Arduino line by line.
@@ -276,13 +743,28 @@ def send_gcode_file(arduino: ArduinoInterface, filepath: str) -> bool:
 
 def main() -> None:
     """Main entry point for command-line usage."""
-    parser = argparse.ArgumentParser(description="Send G-code files to Arduino over serial")
+    parser = argparse.ArgumentParser(description="Arduino interface for Hydrawlics robotic arm")
     parser.add_argument("--port", type=str, default=None,
                         help="Serial port to connect to (e.g., /dev/ttyACM0 or COM3)")
     parser.add_argument("--gcode_file", type=str, default=None,
                         help="Path to the G-code file to send")
+    parser.add_argument("--monitor", action="store_true",
+                        help="Run interactive monitor mode with keyboard control")
     args = parser.parse_args()
 
+    # Auto-detect port if not provided
+    port_to_use = args.port or detect_serial_port()
+    if port_to_use is None:
+        print("No serial ports found. Specify --port COMx or connect device and try again.")
+        exit(1)
+    print(f"Using serial port: {port_to_use}")
+
+    # Monitor mode
+    if args.monitor:
+        run_monitor_mode(port_to_use)
+        return
+
+    # G-code file mode (original functionality)
     # Find G-code file
     if args.gcode_file:
         gcode_file = args.gcode_file
@@ -291,13 +773,6 @@ def main() -> None:
         gcode_file = gcode_files[0]
         if len(gcode_files) > 1:
             print(f"Found {len(gcode_files)} G-code files, using: {gcode_file}")
-
-    # Auto-detect port if not provided
-    port_to_use = args.port or detect_serial_port()
-    if port_to_use is None:
-        print("No serial ports found. Specify --port COMx or connect device and try again.")
-        exit(1)
-    print(f"Using serial port: {port_to_use}")
 
     # Send G-code file
     try:
