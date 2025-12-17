@@ -3,24 +3,46 @@ import {SERVER_URL} from "../constants.ts";
 import {onMounted, ref} from "vue";
 import axios, {AxiosError} from "axios";
 
-export type ConnectionLevel = 'local' | 'server' | 'robot'
+enum ConnectionLevel {
+  Local,
+  Server,
+  Robot,
+}
 
+// undefined means that connection hasn't been tried yet
 const connectionStatus = ref<undefined | ConnectionLevel>(undefined);
 
 const tryConnectServer = async () => {
+  if ((connectionStatus.value ?? 0) > 1) return;
   const response = await axios.get(SERVER_URL + `/ping`, {})
   const res = response.data;
-  console.log(res)
-  console.log("connected")
-  connectionStatus.value = 'server';
+  console.log("connected to server")
+  connectionStatus.value = ConnectionLevel.Server;
 }
+
+const tryConnectArduino = async () => {
+  if ((connectionStatus.value ?? 0) > 2) return;
+  const response = await axios.get(SERVER_URL + `/arduino/status`, {})
+  const res = response.data;
+  console.log(res["connected"])
+  if (res["connected"]) {
+    connectionStatus.value = ConnectionLevel.Robot;
+    console.log("connected to robot")
+  } else {
+    connectionStatus.value = ConnectionLevel.Server;
+    throw new Error("Arduino was not connected");
+  }
+}
+
 
 const connectIter = async () => {
   try {
     await tryConnectServer();
-    setTimeout(connectIter, 3000);
+    await tryConnectArduino();
+
+    if (connectionStatus.value == undefined) connectionStatus.value = ConnectionLevel.Local;
+    setTimeout(connectIter, 4000);
   } catch (error) {
-    connectionStatus.value = 'local';
     setTimeout(connectIter, 1000);
   }
 }
@@ -42,9 +64,9 @@ defineExpose({
     <svg xmlns="http://www.w3.org/2000/svg" height="20px" viewBox="0 -960 960 960" width="24px" fill="#e3e3e3"><path d="M160-80q-33 0-56.5-23.5T80-160v-360q0-33 23.5-56.5T160-600h80v-200q0-33 23.5-56.5T320-880h480q33 0 56.5 23.5T880-800v360q0 33-23.5 56.5T800-360h-80v200q0 33-23.5 56.5T640-80H160Zm0-80h480v-280H160v280Zm560-280h80v-280H320v120h320q33 0 56.5 23.5T720-520v80Z"/></svg>
   </div>
 
-  <div class="flex flex-row dots" :class="{'error-dots': connectionStatus == 'local'}">
+  <div class="flex flex-row dots" :class="{'error-dots': connectionStatus == ConnectionLevel.Local}">
     <span v-for="i in 3" :style="{animationDelay: i/5+0.2+'s'}">
-      <span v-if="i == 2 && connectionStatus == 'local'" class="error-x">+</span>
+      <span v-if="i == 2 && connectionStatus == ConnectionLevel.Local" class="error-x">+</span>
       <template v-else>·</template>
     </span>
   </div>
@@ -54,9 +76,9 @@ defineExpose({
   </div>
 
 
-  <div class="flex flex-row dots" :class="{'error-dots': true, 'hide': connectionStatus == 'local', 'second-connect': connectionStatus == 'server' || connectionStatus == undefined}">
+  <div class="flex flex-row dots" :class="{'error-dots': connectionStatus == ConnectionLevel.Server, 'hide': connectionStatus == ConnectionLevel.Local, 'second-connect': connectionStatus == ConnectionLevel.Server || connectionStatus == undefined}">
     <span v-for="i in 3" :style="{animationDelay: i/5+1+'s'}">
-      <span v-if="i == 2 && true" class="error-x">+</span>
+      <span v-if="i == 2 && connectionStatus == ConnectionLevel.Server" class="error-x">+</span>
       <template v-else>·</template>
     </span>
   </div>

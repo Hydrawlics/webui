@@ -35,6 +35,10 @@ os.makedirs(app.config['PROCESSED_FOLDER'], exist_ok=True)
 # In-memory job storage (use Redis in production)
 jobs = {}
 
+Z_SAFE_MM = 90.0
+# height at which the pen will touch and draw
+Z_CUT_MM = 15.0
+
 # Arduino connection state
 arduino_connection = {
     'connected': False,
@@ -42,6 +46,7 @@ arduino_connection = {
     'interface': None,
     'last_check': None
 }
+arduino_lock = threading.Lock()
 
 # Allowed file extensions
 ALLOWED_EXTENSIONS = {'png', 'jpg'}
@@ -55,6 +60,69 @@ def sort_polygons_by_area(contours, sort_by='area'):
 
 def allowed_file(filename):
     return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
+
+def ensure_arduino_connected(port=None):
+    """
+    Ensure Arduino is connected. Returns (success, port, error_message).
+    If already connected, returns immediately. Otherwise attempts connection.
+    Thread-safe via arduino_lock.
+    """
+    with arduino_lock:
+        if arduino_connection['connected'] and arduino_connection['interface'] is not None:
+            return True, arduino_connection['port'], None
+
+        port = port or arduino_connection['port'] or detect_serial_port()
+        if not port:
+            return False, None, "No Arduino found. Please connect Arduino and try again."
+
+        # Close existing connection if any
+        if arduino_connection['interface']:
+            try:
+                arduino_connection['interface'].close()
+            except:
+                pass
+
+        try:
+            arduino_connection['interface'] = ArduinoInterface(port=port)
+            arduino_connection['connected'] = True
+            arduino_connection['port'] = port
+            return True, port, None
+        except PermissionError:
+            arduino_connection['connected'] = False
+            arduino_connection['interface'] = None
+            return False, port, f"Permission denied accessing {port}. On Linux, add your user to the 'dialout' group: sudo usermod -a -G dialout $USER (then logout/login)"
+        except SerialException as e:
+            arduino_connection['connected'] = False
+            arduino_connection['interface'] = None
+            return False, port, f"Connection failed: {str(e)}"
+        except Exception as e:
+            arduino_connection['connected'] = False
+            arduino_connection['interface'] = None
+            return False, port, f"Failed to connect to {port}: {str(e)}"
+
+
+def arduino_keepalive():
+    """Background thread to maintain Arduino connection"""
+    while True:
+        with arduino_lock:
+            if arduino_connection['connected'] and arduino_connection['port']:
+                # Verify the connection is still valid by checking if port exists
+                if not os.path.exists(arduino_connection['port']):
+                    print(f"[keepalive] Arduino disconnected (port {arduino_connection['port']} no longer exists)")
+                    arduino_connection['connected'] = False
+                    arduino_connection['port'] = None  # Clear port so we re-detect on reconnect
+                    if arduino_connection['interface']:
+                        try:
+                            arduino_connection['interface'].close()
+                        except:
+                            pass
+                    arduino_connection['interface'] = None
+
+        if not arduino_connection['connected']:
+            success, port, error = ensure_arduino_connected()
+            if success:
+                print(f"[keepalive] Arduino auto-connected on {port}")
+        sleep(5)
 
 def apply_edge_detection(input_path, output_path, job_id):
     """Apply edge detection to image in background thread and generate G-code"""
@@ -100,7 +168,7 @@ def apply_edge_detection(input_path, output_path, job_id):
 
         # Calculate scale factor to convert pixels to mm
         # Drawing space: 316.8mm (width) x 178.2mm (height), origin at bottom-left
-        DRAWING_WIDTH_MM = 220
+        DRAWING_WIDTH_MM = 200
         DRAWING_HEIGHT_MM = 120
 
         img_height, img_width = img.shape[:2]
@@ -126,7 +194,7 @@ def apply_edge_detection(input_path, output_path, job_id):
         # Always save to the same filename (overwrites previous)
         gcode_path = os.path.join(os.path.dirname(__file__), 'output.gcode')  # Save in main folder
 
-        path_to_gcode(gcode_path, paths, z_safe=110.0, z_cut=50.0,
+        path_to_gcode(gcode_path, paths, z_safe=Z_SAFE_MM, z_cut=Z_CUT_MM,
                       feed_xy=1500, feed_z=3000, scale=scale, offset_x=offset_x, offset_y=offset_y)
     
         jobs[job_id]['gcode_path'] = gcode_path
@@ -154,10 +222,12 @@ def contours_to_paths(contours):
     for contour in contours:
         # contour shape is (N, 1, 2), reshape to (N, 2)
         path = [(float(pt[0]), float(pt[1])) for pt in contour.reshape(-1, 2)]
+        if path:
+            path.append(path[0])  # Close the polygon
         paths.append(path)
     return paths
 
-def generate_outline_gcode(output_path, width_mm=227.3, height_mm=127.9, z_safe=150.0, z_cut=50.0):
+def generate_outline_gcode(output_path, width_mm=227.3, height_mm=127.9, z_safe=Z_SAFE_MM, z_cut=Z_CUT_MM):
     """Generate G-code to outline the drawing area rectangle"""
     # Convert mm to meters
     width_m = width_mm / 1000.0
@@ -195,7 +265,8 @@ def generate_outline_gcode(output_path, width_mm=227.3, height_mm=127.9, z_safe=
 # sanity check route
 @app.route('/ping', methods=['GET'])
 def ping_pong():
-    return jsonify('pong!')
+    ard_connection_status = 'pong!' if arduino_connection['connected'] else 'unavailable'
+    return jsonify({'server': 'pong!', 'arduino': ard_connection_status})
 
 # sanity check route
 @app.route('/config', methods=['GET'])
@@ -425,23 +496,10 @@ def execute_gcode_background(job_id, gcode_path, show_outline=False):
         jobs[job_id]['execution_progress'] = 0
 
         # Connect to Arduino if not already connected
-        if not arduino_connection['connected'] or arduino_connection['interface'] is None:
-            port = arduino_connection['port'] or detect_serial_port()
-            if not port:
-                raise Exception("No Arduino found. Please connect Arduino and try again.")
-
-            print(f"[{job_id}] Detected port: {port}")
-            print(f"[{job_id}] Connecting to Arduino on {port}...")
-
-            try:
-                arduino_connection['interface'] = ArduinoInterface(port=port)
-                arduino_connection['connected'] = True
-                arduino_connection['port'] = port
-                print(f"[{job_id}] Connected to Arduino")
-            except PermissionError as e:
-                raise Exception(f"Permission denied accessing {port}. On Linux, add your user to the 'dialout' group: sudo usermod -a -G dialout $USER (then logout/login)")
-            except Exception as e:
-                raise Exception(f"Failed to connect to {port}: {str(e)}")
+        success, port, error = ensure_arduino_connected()
+        if not success:
+            raise Exception(error)
+        print(f"[{job_id}] Connected to Arduino on {port}")
 
         jobs[job_id]['execution_status'] = 'executing'
         jobs[job_id]['execution_progress'] = 10
@@ -507,36 +565,18 @@ def arduino_status():
 @app.route('/arduino/connect', methods=['POST'])
 def arduino_connect():
     """Manually connect to Arduino"""
-    try:
-        # Get port from request or auto-detect
-        data = request.get_json() or {}
-        port = data.get('port') or detect_serial_port()
+    data = request.get_json() or {}
+    port = data.get('port')
 
-        if not port:
-            return jsonify({'error': 'No Arduino found'}), 404
+    success, connected_port, error = ensure_arduino_connected(port)
+    if not success:
+        return jsonify({'error': error}), 500 if connected_port else 404
 
-        # Close existing connection if any
-        if arduino_connection['interface']:
-            try:
-                arduino_connection['interface'].close()
-            except:
-                pass
-
-        # Connect
-        arduino_connection['interface'] = ArduinoInterface(port=port)
-        arduino_connection['connected'] = True
-        arduino_connection['port'] = port
-
-        return jsonify({
-            'connected': True,
-            'port': port,
-            'message': 'Connected to Arduino successfully'
-        })
-
-    except SerialException as e:
-        arduino_connection['connected'] = False
-        arduino_connection['interface'] = None
-        return jsonify({'error': f'Connection failed: {str(e)}'}), 500
+    return jsonify({
+        'connected': True,
+        'port': connected_port,
+        'message': 'Connected to Arduino successfully'
+    })
 
 @app.route('/jobs/<job_id>/execute', methods=['POST'])
 def execute_job(job_id):
@@ -574,4 +614,10 @@ def execute_job(job_id):
     }), 202
 
 if __name__ == '__main__':
+    # Start Arduino keepalive thread (only in reloader child process to avoid double startup)
+    if os.environ.get('WERKZEUG_RUN_MAIN') == 'true':
+        keepalive_thread = threading.Thread(target=arduino_keepalive, daemon=True)
+        keepalive_thread.start()
+        print("[main] Arduino keepalive thread started")
+
     app.run(debug=True, host='0.0.0.0', port=5000)

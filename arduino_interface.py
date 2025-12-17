@@ -110,7 +110,7 @@ class ArduinoInterface:
     """Interface for communicating with Arduino using G-code over serial."""
 
     def __init__(self, port: str = '/dev/ttyACM0', baudrate: int = BAUD_RATE,
-                 timeout: float = DEFAULT_TIMEOUT) -> None:
+                 timeout: float = DEFAULT_TIMEOUT, require_startup_message: bool = False) -> None:
         """
         Initialize Arduino serial connection.
 
@@ -118,21 +118,49 @@ class ArduinoInterface:
             port: Serial port path
             baudrate: Communication baud rate
             timeout: Default timeout for serial operations
+            require_startup_message: If True, wait for Arduino to send a message on startup.
+                                     Set to False if auto-reset is disabled (e.g., GND-RESET capacitor).
 
         Raises:
-            SerialException: If Arduino doesn't respond within timeout
+            SerialException: If Arduino doesn't respond within timeout (when require_startup_message=True)
         """
         self.timeout = timeout
-        self.ser = serial.Serial(port, baudrate, dsrdtr=False, rtscts=False, timeout=timeout)
 
-        # Wait for Arduino to reset
-        sleep(2)
+        # Open port with explicit DTR control
+        self.ser = serial.Serial()
+        self.ser.port = port
+        self.ser.baudrate = baudrate
+        self.ser.timeout = timeout
+        self.ser.dtr = False  # Start with DTR low
+        self.ser.open()
 
-        # Wait for initial connection message
-        if not self._wait_for_initial_response():
-            raise SerialException("Arduino not connected")
+        # Clear any stale data from previous connections
+        self.ser.reset_input_buffer()
+        self.ser.reset_output_buffer()
 
-        print("Arduino connected")
+        # Try to trigger Arduino reset (may not work if auto-reset is disabled)
+        sleep(0.1)
+        self.ser.dtr = True
+        sleep(0.1)
+        self.ser.dtr = False
+        sleep(0.1)
+        self.ser.dtr = True
+
+        # Brief delay for any reset to complete
+        sleep(0.5)
+
+        # Clear buffers again after any reset
+        self.ser.reset_input_buffer()
+        self.ser.reset_output_buffer()
+
+        if require_startup_message:
+            # Wait for initial connection message (Arduino must send something on boot)
+            if not self._wait_for_initial_response():
+                raise SerialException("Arduino not connected")
+            print("Arduino connected (startup message received)")
+        else:
+            # Assume connection is good - Arduino may already be running (no auto-reset)
+            print("Arduino connected (auto-reset disabled, assuming ready)")
 
     def __enter__(self):
         """Context manager entry."""
@@ -155,8 +183,14 @@ class ArduinoInterface:
             True if response received, False otherwise
         """
         deadline = time.time() + self.timeout
+        bytes_received = 0
 
         while time.time() < deadline:
+            # Check if any data available
+            waiting = self.ser.in_waiting
+            if waiting > 0:
+                bytes_received += waiting
+
             line = self.ser.readline()
             if not line:
                 continue
@@ -166,7 +200,7 @@ class ArduinoInterface:
                 print(f"Initial device response: {received}")
                 return True
 
-        print("No initial response from device within timeout.")
+        print(f"No initial response from device within timeout. (bytes_received={bytes_received})")
         return False
 
     def _read_response(self, timeout: float) -> Optional[str]:

@@ -20,7 +20,7 @@ const detailLevel = ref<number>(50); // Detail level from 1 (less detail) to 100
 
 const jobId = ref<string | null>(null);
 
-const sitestage = ref<'not-uploaded' | 'uploading' | 'processing' | 'done'>('not-uploaded');
+const sitestage = ref<'not-uploaded' | 'uploading' | 'processing' | 'ready-to-draw' | 'drawing' | 'done'>('not-uploaded');
 const fileState = ref<FileStatus | null>(null);
 
 const hConfig = ref<HConfig | null>(null);
@@ -112,7 +112,7 @@ const startProgressChecks = () => {
     console.log(fileState.value)
     if (fileState.value?.status === 'completed') {
       clearInterval(interval);
-      sitestage.value = 'done';
+      sitestage.value = 'ready-to-draw';
     }
   }, 250)
 }
@@ -195,60 +195,10 @@ watch(connectionStatus, async (newStatus) => {
     </div>
 
     <!-- Show image and start drawing button -->
-    <div v-else-if="sitestage == 'done'" class="flex flex-column items-center">
+    <div v-else-if="sitestage == 'ready-to-draw'" class="flex flex-column items-center">
       <img v-if="fileState?.download_url" :src="SERVER_URL + fileState.download_url" class="result-img mb-4"/>
 
-      <!-- Execution Status Display -->
-      <div class="execution-status-container">
-        <!-- No execution started -->
-        <div v-if="!fileState?.execution_status" class="flex flex-column items-center gap-2">
-          <button @click="startDrawing" class="start-drawing-btn">
-            Start Drawing
-          </button>
-          <div class="text-sm" style="color: var(--md-sys-color-on-surface-variant)">
-            Ready to send to Arduino
-          </div>
-        </div>
 
-        <!-- Connecting to Arduino -->
-        <div v-else-if="fileState?.execution_status === 'connecting'" class="flex flex-row items-center gap-2">
-          <div style="color: var(--md-sys-color-on-background); font-family: monospace">
-            Connecting to Arduino
-          </div>
-          <loading-dots style="font-size: 1.5rem"/>
-        </div>
-
-        <!-- Executing -->
-        <div v-else-if="fileState?.execution_status === 'executing'" class="flex flex-column items-center gap-2">
-          <div style="color: var(--md-sys-color-on-background); font-family: monospace; font-size: 1.2rem">
-            Drawing in progress...
-          </div>
-          <loading-dots style="font-size: 1.5rem"/>
-        </div>
-
-        <!-- Execution Completed -->
-        <div v-else-if="fileState?.execution_status === 'completed'" class="flex flex-column items-center gap-2">
-          <div style="color: var(--md-sys-color-primary); font-weight: 600; font-size: 1.2rem">
-            ✓ Drawing Complete!
-          </div>
-          <button @click="startDrawing" class="secondary" style="font-size: 0.9rem">
-            Draw Again
-          </button>
-        </div>
-
-        <!-- Execution Failed -->
-        <div v-else-if="fileState?.execution_status === 'failed'" class="flex flex-column items-center gap-2">
-          <div style="color: var(--md-sys-color-error); font-weight: 600">
-            ✗ Drawing Failed
-          </div>
-          <div style="color: var(--md-sys-color-on-surface-variant); font-size: 0.9rem; text-align: center; max-width: 400px">
-            {{ fileState?.execution_error || 'Unknown error occurred' }}
-          </div>
-          <button @click="startDrawing" class="secondary" style="font-size: 0.9rem">
-            Try Again
-          </button>
-        </div>
-      </div>
     </div>
 
 
@@ -257,7 +207,7 @@ watch(connectionStatus, async (newStatus) => {
   </div>
 
   <div class="main-container container mb-6">
-    <div class="flex flex-row mt-4 p-5 rounded-4xl" style="background-color: var(--md-sys-color-surface-container)">
+    <div v-if="sitestage == 'not-uploaded' || sitestage == 'processing' || sitestage == 'uploading'" class="flex flex-row mt-4 p-5 rounded-4xl" style="background-color: var(--md-sys-color-surface-container)">
 
       <div class="flex flex-col flex-1">
         <h2 class="text-xl flex-1" style="color: var(--md-sys-color-on-surface)">
@@ -297,6 +247,57 @@ watch(connectionStatus, async (newStatus) => {
       >
 <!--        <div v-if="!backgroundImage" class="text-gray-300">Velg et bilde</div>-->
         <svg xmlns="http://www.w3.org/2000/svg" height="24px" viewBox="0 -960 960 960" width="24px" fill="#e3e3e3"><path d="M160-160q-33 0-56.5-23.5T80-240v-480q0-33 23.5-56.5T160-800h240l80 80h320q33 0 56.5 23.5T880-640H447l-80-80H160v480l96-320h684L837-217q-8 26-29.5 41.5T760-160H160Zm84-80h516l72-240H316l-72 240Zm0 0 72-240-72 240Zm-84-400v-80 80Z"/></svg>
+      </div>
+    </div>
+    <!-- Execution Status Display -->
+    <div v-else-if="sitestage == 'ready-to-draw'" class="execution-status-container">
+      <!-- No execution started -->
+      <div v-if="!fileState?.execution_status" class="flex flex-column items-center gap-2">
+        <button @click="startDrawing" class="start-drawing-btn">
+          Start Drawing
+        </button>
+        <div class="text-sm" style="color: var(--md-sys-color-on-surface-variant)">
+          Ready to send to Arduino
+        </div>
+      </div>
+
+      <!-- Connecting to Arduino -->
+      <div v-else-if="fileState?.execution_status === 'connecting'" class="flex flex-row items-center gap-2">
+        <div style="color: var(--md-sys-color-on-background); font-family: monospace">
+          Connecting to Arduino
+        </div>
+        <loading-dots style="font-size: 1.5rem"/>
+      </div>
+
+      <!-- Executing -->
+      <div v-else-if="fileState?.execution_status === 'executing'" class="flex flex-column items-center gap-2">
+        <div style="color: var(--md-sys-color-on-background); font-family: monospace; font-size: 1.2rem">
+          Drawing in progress...
+        </div>
+        <loading-dots style="font-size: 1.5rem"/>
+      </div>
+
+      <!-- Execution Completed -->
+      <div v-else-if="fileState?.execution_status === 'completed'" class="flex flex-column items-center gap-2">
+        <div style="color: var(--md-sys-color-primary); font-weight: 600; font-size: 1.2rem">
+          ✓ Drawing Complete!
+        </div>
+        <button @click="startDrawing" class="secondary" style="font-size: 0.9rem">
+          Draw Again
+        </button>
+      </div>
+
+      <!-- Execution Failed -->
+      <div v-else-if="fileState?.execution_status === 'failed'" class="flex flex-column items-center gap-2">
+        <div style="color: var(--md-sys-color-error); font-weight: 600">
+          ✗ Drawing Failed
+        </div>
+        <div style="color: var(--md-sys-color-on-surface-variant); font-size: 0.9rem; text-align: center; max-width: 400px">
+          {{ fileState?.execution_error || 'Unknown error occurred' }}
+        </div>
+        <button @click="startDrawing" class="secondary" style="font-size: 0.9rem">
+          Try Again
+        </button>
       </div>
     </div>
     <input ref="input" name="image_uploads" id="image_uploads" type="file" style="display: none" :accept="hConfig?.allowed_extensions.map(ext => '.' + ext).join(', ') ?? ''"/>
@@ -455,7 +456,6 @@ button {
   font-size: 1.1rem;
   padding: 0.8em 2em;
   font-weight: 600;
-  animation: pulse-subtle 2s ease-in-out infinite;
 }
 
 @keyframes pulse-subtle {

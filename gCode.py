@@ -3,6 +3,12 @@ from pathlib import Path
 import argparse
 import sys
 
+# height at which the pen floats over the whiteboard
+Z_SAFE_MM = 100.0
+# height at which the pen will touch and draw
+Z_CUT_MM = 10.0 # seems like real world position is 10mm higher than stated in gcode for some reason, maybe because of the assempbly board.
+# This is measured at the last segment piston connection point and down
+
 def read_coords(df, xcol, ycol, idcol):
 
     if xcol is None or ycol is None:
@@ -48,7 +54,7 @@ def read_coords(df, xcol, ycol, idcol):
 
     return paths, ids
 
-def path_to_gcode(fname, paths, ids=None, z_safe=100.0, z_cut=50.0, feed_xy=1500, feed_z=3000, travel_feed=5000, scale=1.0, offset_x=0.0, offset_y=0.0):
+def path_to_gcode(fname, paths, ids=None, z_safe=Z_SAFE_MM, z_cut=Z_CUT_MM, feed_xy=1500, feed_z=3000, travel_feed=5000, scale=1.0, offset_x=0.0, offset_y=0.0):
     """
     Convert paths to G-code.
 
@@ -70,7 +76,7 @@ def path_to_gcode(fname, paths, ids=None, z_safe=100.0, z_cut=50.0, feed_xy=1500
         "G90",   # absolute positioning (coordinates in meters by default for Arduino)
         f"(z_safe={z_safe}, z_cut={z_cut})",
         f"(scale={scale}, offset_x={offset_x}, offset_y={offset_y})",
-        f"G0 Z{z_safe/1000:.6f} F{travel_feed}"  # Convert mm to meters
+        f"G0 X0.000000 Y0.000000 Z{z_safe/1000:.6f} ; Bottom-left corner\n",
     ]
 
     for i, path in enumerate(paths):
@@ -102,7 +108,7 @@ def path_to_gcode(fname, paths, ids=None, z_safe=100.0, z_cut=50.0, feed_xy=1500
         lines.append(f"G0 Z{z_safe/1000:.6f} F{travel_feed} ; retract after polygon")
         lines.append(f"(--- polygon {i} end ---)")
 
-    lines.append(f"G0 Z{z_safe/1000:.6f} ; final retract")
+    lines.append(f"G0 X0.000000 Y0.000000 Z{z_safe/1000:.6f} ; Bottom-left corner\n",)
     Path(fname).write_text("\n".join(lines) + "\n")
     return fname
 
